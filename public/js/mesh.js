@@ -1,9 +1,11 @@
-import { deriveSenderKey, open, seal } from './crypto.js';
+import { cleanAvatar } from './avatar.js';
+import { deriveSenderKey, open, seal, deriveEpochKeys, newEpochSecret, newPairKeys, derivePairKey, isPub, unb64u } from './crypto.js';
 
 export const e2eeSupported = typeof RTCRtpScriptTransform !== 'undefined' && typeof Worker !== 'undefined';
 
 const MAX_NAME = 40;
 const MAX_CHAT = 2000;
+const SWITCH_DELAY_MS = 1000;
 
 // Strip control and bidirectional-override characters so names can't spoof or reorder text.
 const clean = (v, max) =>
@@ -25,6 +27,18 @@ export class Mesh extends EventTarget {
 
   #sig;
   #roomId;
+  #secret = '';
+  #rotation = false;
+  #rotateOnLeave = true;
+  #rotateEveryMs = 0;
+  #rotateTimer = null;
+  #epoch = 0;
+  #epochKeys = new Map(); // epoch -> { signalKey, mediaRoot, safetyCode, fingerprint }
+  #epochSecrets = new Map();
+  #locked = false;
+  #order = []; // join order; the earliest member still present is the host
+  #pair = null;
+  #waitingEmitted = false;
   #keys;
   #iceServers;
   #selfId = '';
@@ -32,20 +46,30 @@ export class Mesh extends EventTarget {
   #worker = null;
   #destroyed = false;
 
-  constructor({ signaling, roomId, keys, iceServers, selfId, name, useFrameEncryption }) {
+  constructor({ signaling, roomId, keys, secret, rotation = true, rotateOnLeave = true, rotateEveryMinutes = 0, iceServers, selfId, name, useFrameEncryption }) {
     super();
     this.#sig = signaling;
     this.#roomId = roomId;
     this.#keys = keys;
+    this.#secret = secret || '';
+    this.#rotation = !!(rotation && secret);
+    this.#rotateOnLeave = rotateOnLeave;
+    this.#rotateEveryMs = Math.max(0, rotateEveryMinutes) * 60_000;
+    this.#epochKeys.set(0, keys);
     this.#iceServers = iceServers;
     this.#selfId = selfId;
     this.state.name = name;
     this.state.cam = this.camStream.id;
     this.state.e2ee = useFrameEncryption;
+    this.state.pub = null;
+    this.ready = (async () => {
+      if (useFrameEncryption) this.#selfKey = await deriveSenderKey(keys.mediaRoot, selfId);
+      if (this.#rotation) {
+        this.#pair = await newPairKeys();
+        this.state.pub = this.#pair.pub;
+      }
+    })();
     if (useFrameEncryption) {
-      this.ready = deriveSenderKey(keys.mediaRoot, selfId).then((k) => {
-        this.#selfKey = k;
-      });
       this.#worker = new Worker(new URL('./e2ee-worker.js', import.meta.url), { type: 'module' });
       this.#worker.onmessage = ({ data }) => this.#onWorker(data);
       this.#worker.onerror = (e) => console.error('e2ee worker error', e.message);
@@ -58,6 +82,47 @@ export class Mesh extends EventTarget {
 
   get frameEncryption() {
     return !!this.#worker;
+  }
+
+  /** Key generation. 0 is the one derived from the link; every rotation adds one. */
+  get epoch() {
+    return this.#epoch;
+  }
+
+  get rotationEnabled() {
+    return this.#rotation;
+  }
+
+  get locked() {
+    return this.#locked;
+  }
+
+  /** The earliest member still in the room. Hosts rotate keys, remove people and admit newcomers. */
+  get isHost() {
+    return this.#order[0] === this.#selfId;
+  }
+
+  get hostId() {
+    return this.#order[0] || '';
+  }
+
+  get safetyCode() {
+    return this.#epochKeys.get(this.#epoch).safetyCode;
+  }
+
+  get fingerprint() {
+    return this.#epochKeys.get(this.#epoch).fingerprint;
+  }
+
+  /** Call once the members who were already present have been added, in the order the server listed them. */
+  rosterReady() {
+    if (!this.#order.includes(this.#selfId)) this.#order.push(this.#selfId);
+    this.#scheduleRotation();
+  }
+
+  /** People who hold the link but have not been let in yet. Only meaningful for the host. */
+  get knocks() {
+    return [...this.peers.values()].filter((p) => p.knock).map((p) => ({ id: p.id, name: p.knock.name }));
   }
 
   /** Resolves once our own frame key exists. Peers are only built after this. */
@@ -73,15 +138,36 @@ export class Mesh extends EventTarget {
   // candidate can overtake the offer it belongs to. Messages leave strictly in the order queued.
   #outbox = Promise.resolve();
 
-  #send(to, payload) {
+  // Messages are tagged with the key generation that sealed them ("e3.") or "p." for a private
+  // pairwise message, so the receiver knows which key to try without guessing.
+  #send(to, payload, { pair = false, epoch = this.#epoch } = {}) {
     this.#outbox = this.#outbox
       .then(async () => {
         if (this.#destroyed) return;
-        const data = await seal(this.#keys.signalKey, payload, this.#roomId, this.#selfId, to);
-        this.#sig.send(to, data);
+        const data = await this.#sealFor(to, payload, { pair, epoch });
+        if (data) this.#sig.send(to, data);
       })
       .catch((e) => console.warn('send failed', e));
     return this.#outbox;
+  }
+
+  async #sealFor(to, payload, { pair, epoch }) {
+    if (pair) {
+      const key = await this.#pairKey(this.peers.get(to));
+      return key ? `p.${await seal(key, payload, this.#roomId, this.#selfId, to)}` : null;
+    }
+    const n = pair ? 0 : Math.min(epoch, this.#epoch);
+    return `e${n}.${await seal(this.#epochKeys.get(n).signalKey, payload, this.#roomId, this.#selfId, to)}`;
+  }
+
+  async #pairKey(peer) {
+    if (!peer || !this.#pair || !isPub(peer.pub)) return null;
+    peer.pairKey ||= await derivePairKey(this.#pair.priv, peer.pub, this.#roomId, this.#selfId, peer.id);
+    return peer.pairKey;
+  }
+
+  #emit(type, detail) {
+    if (!this.#destroyed) this.dispatchEvent(new CustomEvent(type, { detail }));
   }
 
   setState(patch) {
@@ -114,27 +200,38 @@ export class Mesh extends EventTarget {
       ignore: false,
       pc: null,
       key: null,
-      info: { name: '', audio: true, video: true, hand: false, cam: null, screen: null, e2ee: true },
+      info: { name: '', audio: true, video: true, hand: false, cam: null, screen: null, e2ee: true, av: null },
       streams: new Map(),
       senders: { cam: {}, screen: [] },
       conn: 'connecting',
       crypto: { decrypted: 0, dropped: 0, byStream: {} },
       queue: Promise.resolve(),
+      pub: null,
+      pairKey: null,
+      keys: [],
+      // Once the room has rotated, a newcomer is not built until they prove they hold the current key.
+      admitted: this.#epoch === 0,
+      knock: null,
     };
     this.peers.set(id, peer);
+    if (!this.#order.includes(id)) this.#order.push(id);
     peer.queue = (async () => {
       await this.ready;
-      if (this.#worker) peer.key = await deriveSenderKey(this.#keys.mediaRoot, id);
+      if (this.#worker) {
+        peer.key = await deriveSenderKey(this.#epochKeys.get(this.#epoch).mediaRoot, id);
+        peer.keys = [peer.key];
+      }
       if (this.#destroyed || this.peers.get(id) !== peer) return;
-      this.#build(peer);
+      if (peer.admitted) this.#build(peer);
     })().catch((e) => console.warn('peer setup failed', e));
     return peer;
   }
 
-  removePeer(id) {
+  removePeer(id, { silent = false } = {}) {
     const peer = this.peers.get(id);
     if (!peer) return;
     this.peers.delete(id);
+    this.#order = this.#order.filter((x) => x !== id);
     clearTimeout(peer.fallback);
     try {
       peer.pc?.close();
@@ -143,6 +240,10 @@ export class Mesh extends EventTarget {
     }
     this.#applyBitrates();
     this.dispatchEvent(new CustomEvent('peer-left', { detail: { id, name: peer.info.name } }));
+    // Someone who knew the key just left: roll to a fresh one that they never receive.
+    if (!silent && peer.admitted && peer.info.name && this.#rotation && this.#rotateOnLeave && this.isHost && this.peers.size) {
+      this.rotate({ reason: 'left' });
+    }
   }
 
   #build(peer) {
@@ -322,22 +423,81 @@ export class Mesh extends EventTarget {
   /* ---------- receiving ---------- */
 
   handleMessage({ from, to, d }) {
-    if (from === this.#selfId) return;
+    if (from === this.#selfId || typeof d !== 'string') return;
+    const dot = d.indexOf('.');
+    if (dot < 1) return;
+    const tag = d.slice(0, dot);
+    const body = d.slice(dot + 1);
     const peer = this.peers.get(from) || this.addPeer(from);
     if (!peer) return;
     // Keep per-peer processing in order: SDP and ICE must be applied in the order they were sent.
     peer.queue = peer.queue
       .then(async () => {
-        const payload = await open(this.#keys.signalKey, d, this.#roomId, from, to);
-        if (payload && this.peers.get(from) === peer) await this.#process(peer, payload);
+        const payload = await this.#openTagged(peer, tag, body, from, to);
+        if (payload && this.peers.get(from) === peer) await this.#process(peer, payload, tag);
       })
       .catch((e) => console.warn('message failed', e));
   }
 
-  async #process(peer, p) {
+  async #openTagged(peer, tag, body, from, to) {
+    if (tag === 'p') {
+      const key = await this.#pairKey(peer);
+      return key ? open(key, body, this.#roomId, from, to) : null;
+    }
+    const m = /^e(\d{1,6})$/.exec(tag);
+    if (!m) return null;
+    const n = Number(m[1]);
+    const keys = this.#epochKeys.get(n);
+    if (!keys) {
+      // Sealed with a generation we never received: the room rotated and we were not given the key.
+      if (n > this.#epoch && !this.#waitingEmitted) {
+        this.#waitingEmitted = true;
+        this.#emit('waiting', {});
+      }
+      return null;
+    }
+    const payload = await open(keys.signalKey, body, this.#roomId, from, to);
+    if (payload && n > 0 && n === this.#epoch && !peer.admitted) {
+      peer.admitted = true;
+      peer.knock = null;
+      this.#emit('knock-clear', { id: peer.id });
+      if (peer.pc === null) await this.#finishAdmit(peer);
+    }
+    return payload;
+  }
+
+  async #finishAdmit(peer) {
+    await this.ready;
+    if (this.#worker && !peer.keys.length) {
+      peer.key = await deriveSenderKey(this.#epochKeys.get(this.#epoch).mediaRoot, peer.id);
+      peer.keys = [peer.key];
+    }
+    if (!this.#destroyed && this.peers.get(peer.id) === peer && !peer.pc) this.#build(peer);
+  }
+
+  async #process(peer, p, tag) {
+    // After a rotation, a message sealed with the link-only key can only be a knock from a newcomer
+    // (or the host's admit). Everything else from it is ignored.
+    if (tag === 'e0' && this.#epoch > 0) {
+      if (p?.k === 'state' && !peer.admitted) this.#onKnock(peer, p.s);
+      return;
+    }
     switch (p?.k) {
       case 'state':
         return this.#onState(peer, p.s);
+      case 'admit':
+        return this.#onAdmit(peer, p);
+      case 'rekey':
+        return tag === 'p' && peer.id === this.hostId ? this.#onRekey(p) : undefined;
+      case 'removed':
+        if (tag === 'p' && peer.id === this.hostId) this.#emit('removed', {});
+        return;
+      case 'room':
+        if (peer.id === this.hostId && typeof p.locked === 'boolean') {
+          this.#locked = p.locked;
+          this.#emit('epoch', { epoch: this.#epoch, reason: p.locked ? 'locked' : 'unlocked', locked: this.#locked });
+        }
+        return;
       case 'chat': {
         const text = typeof p.text === 'string' ? p.text.slice(0, MAX_CHAT) : '';
         if (text.trim()) {
@@ -363,6 +523,174 @@ export class Mesh extends EventTarget {
     }
   }
 
+  /* ---------- key rotation and admission ---------- */
+
+  #onKnock(peer, s) {
+    if (!s || typeof s !== 'object') return;
+    if (isPub(s.pub)) {
+      if (!peer.pub || peer.pub.x !== s.pub.x || peer.pub.y !== s.pub.y) peer.pairKey = null;
+      peer.pub = s.pub;
+    }
+    if (!this.isHost || !this.#rotation) return;
+    const name = clean(s.name, MAX_NAME) || 'Guest';
+    if (!this.#locked) {
+      this.admit(peer.id);
+    } else if (!peer.knock) {
+      peer.knock = { name };
+      this.#emit('knock', { id: peer.id, name });
+    }
+  }
+
+  /** Host: give a newcomer the current key generation. */
+  async admit(id) {
+    const peer = this.peers.get(id);
+    const e = this.#epochSecrets.get(this.#epoch);
+    if (!this.isHost || !peer || !e || !(await this.#pairKey(peer))) return false;
+    peer.knock = null;
+    this.#emit('knock-clear', { id });
+    this.#outbox = this.#outbox
+      .then(async () => {
+        const blob = await seal(await this.#pairKey(peer), { k: 'rekey', epoch: this.#epoch, e, locked: this.#locked }, this.#roomId, this.#selfId, id);
+        // The outer layer uses the link key: the newcomer cannot derive a pairwise key until it has our public key.
+        const outer = await seal(this.#epochKeys.get(0).signalKey, { k: 'admit', hpub: this.#pair.pub, blob }, this.#roomId, this.#selfId, id);
+        this.#sig.send(id, `e0.${outer}`);
+      })
+      .catch((err) => console.warn('admit failed', err));
+    return true;
+  }
+
+  /** Host: refuse a newcomer. They simply never receive the key. */
+  deny(id) {
+    const peer = this.peers.get(id);
+    if (peer) peer.knock = null;
+    this.#emit('knock-clear', { id });
+  }
+
+  async #onAdmit(peer, p) {
+    // Only the host can admit, and only someone still on the link-only key needs it.
+    if (peer.id !== this.hostId || this.#epoch !== 0 || !isPub(p.hpub) || typeof p.blob !== 'string' || !this.#pair) return;
+    peer.pub = p.hpub;
+    peer.pairKey = null;
+    const key = await this.#pairKey(peer);
+    const inner = key && (await open(key, p.blob, this.#roomId, peer.id, this.#selfId));
+    if (inner?.k === 'rekey') await this.#install(inner, { joiner: true });
+  }
+
+  async #onRekey(p) {
+    if (Array.isArray(p.kicked)) for (const id of p.kicked) if (typeof id === 'string' && id !== this.#selfId) this.removePeer(id, { silent: true });
+    await this.#install(p, { joiner: false });
+  }
+
+  /** Host: move everyone still here to a fresh key generation. `exclude` are removed from the room. */
+  rotate({ reason = 'manual', lock, exclude = [] } = {}) {
+    if (!this.#rotation || !this.isHost || this.#destroyed) return Promise.resolve(false);
+    const task = this.#outbox.then(async () => {
+      if (this.#destroyed) return false;
+      const epoch = this.#epoch + 1;
+      const e = newEpochSecret();
+      const locked = typeof lock === 'boolean' ? lock : this.#locked;
+      for (const peer of this.peers.values()) {
+        const key = peer.admitted && !peer.knock && (await this.#pairKey(peer));
+        if (!key) continue;
+        if (exclude.includes(peer.id)) {
+          this.#sig.send(peer.id, `p.${await seal(key, { k: 'removed' }, this.#roomId, this.#selfId, peer.id)}`);
+        } else {
+          const msg = { k: 'rekey', epoch, e, locked, kicked: exclude };
+          this.#sig.send(peer.id, `p.${await seal(key, msg, this.#roomId, this.#selfId, peer.id)}`);
+        }
+      }
+      for (const id of exclude) this.removePeer(id, { silent: true });
+      await this.#install({ epoch, e, locked }, { joiner: false, reason });
+      return true;
+    }).catch((err) => {
+      console.warn('rotation failed', err);
+      return false;
+    });
+    this.#outbox = task;
+    return task;
+  }
+
+  /** Host: remove someone. The room rotates without them and locks so they cannot walk back in. */
+  kick(id) {
+    return this.rotate({ reason: 'removed', lock: true, exclude: [id] });
+  }
+
+  /** Host: lock or unlock the room. Locking rotates, because the link alone must stop being enough. */
+  async setLocked(locked) {
+    if (!this.isHost) return;
+    if (locked && this.#epoch === 0) return this.rotate({ reason: 'locked', lock: true });
+    this.#locked = locked;
+    this.#send('*', { k: 'room', locked });
+    this.#emit('epoch', { epoch: this.#epoch, reason: locked ? 'locked' : 'unlocked', locked });
+  }
+
+  async #install({ epoch, e, locked }, { joiner = false, reason = 'rotated' } = {}) {
+    if (!Number.isInteger(epoch) || epoch <= this.#epoch || typeof e !== 'string') return;
+    try {
+      if (unb64u(e).length !== 32) return;
+    } catch {
+      return;
+    }
+    const keys = await deriveEpochKeys(this.#roomId, this.#secret, e, epoch);
+    if (epoch <= this.#epoch) return;
+    this.#epochKeys.set(epoch, keys);
+    this.#epochSecrets.set(epoch, e);
+    for (const n of [...this.#epochKeys.keys()]) {
+      if (n < epoch - 1 && n !== 0) this.#epochKeys.delete(n);
+    }
+    this.#epoch = epoch;
+    this.#locked = !!locked;
+    this.#waitingEmitted = false;
+
+    if (joiner) {
+      // Anything built on the link-only key never reached anyone; start every connection over.
+      for (const peer of this.peers.values()) {
+        clearTimeout(peer.fallback);
+        try {
+          peer.pc?.close();
+        } catch {
+          /* already closed */
+        }
+        Object.assign(peer, { pc: null, making: false, ignore: false, pendingIce: [], conn: 'connecting', admitted: true });
+        peer.streams.clear();
+        peer.senders = { cam: {}, screen: [] };
+      }
+    }
+    // Receivers learn the new key at once and keep the previous one for a moment.
+    if (this.#worker) {
+      for (const peer of this.peers.values()) {
+        const nk = await deriveSenderKey(keys.mediaRoot, peer.id);
+        peer.keys = joiner ? [nk] : [nk, ...peer.keys.slice(0, 1)];
+        peer.key = nk;
+        this.#worker.postMessage({ type: 'keys', operation: 'decrypt', peerId: peer.id, keys: peer.keys });
+      }
+      const next = await deriveSenderKey(keys.mediaRoot, this.#selfId);
+      const apply = () => {
+        if (this.#destroyed || this.#epoch !== epoch) return;
+        this.#selfKey = next;
+        this.#worker.postMessage({ type: 'keys', operation: 'encrypt', keys: [next] });
+      };
+      // Senders switch a moment later so every receiver already holds the new key.
+      if (joiner) apply();
+      else setTimeout(apply, SWITCH_DELAY_MS);
+    }
+    if (joiner) for (const peer of this.peers.values()) this.#build(peer);
+    this.#emit('epoch', { epoch, reason: joiner ? 'joined' : reason, locked: this.#locked });
+    this.#send('*', { k: 'state', s: this.state });
+    this.#scheduleRotation();
+  }
+
+  // Periodic rotation: whoever is host when the timer fires rolls the keys. Calls keep running
+  // because receivers hold the old key briefly and senders only switch once everyone has the new one.
+  #scheduleRotation() {
+    clearTimeout(this.#rotateTimer);
+    if (!this.#rotation || !this.#rotateEveryMs || this.#destroyed) return;
+    this.#rotateTimer = setTimeout(() => {
+      if (this.isHost && this.peers.size) this.rotate({ reason: 'timer' });
+      else this.#scheduleRotation();
+    }, this.#rotateEveryMs);
+  }
+
   #onState(peer, s) {
     if (!s || typeof s !== 'object') return;
     const first = !peer.info.name;
@@ -375,7 +703,12 @@ export class Mesh extends EventTarget {
       cam: typeof s.cam === 'string' ? s.cam : null,
       screen: typeof s.screen === 'string' ? s.screen : null,
       e2ee: s.e2ee !== false,
+      av: cleanAvatar(s.av),
     };
+    if (isPub(s.pub) && (!peer.pub || peer.pub.x !== s.pub.x || peer.pub.y !== s.pub.y)) {
+      peer.pub = s.pub;
+      peer.pairKey = null;
+    }
     if (first) this.dispatchEvent(new CustomEvent('peer-joined', { detail: { id: peer.id, name: peer.info.name } }));
     if (peer.info.hand && !prev.hand) {
       this.dispatchEvent(new CustomEvent('hand', { detail: { id: peer.id, name: peer.info.name } }));
@@ -428,6 +761,7 @@ export class Mesh extends EventTarget {
 
   destroy({ keepLocal = false } = {}) {
     this.#destroyed = true;
+    clearTimeout(this.#rotateTimer);
     for (const peer of this.peers.values()) {
       clearTimeout(peer.fallback);
       try {

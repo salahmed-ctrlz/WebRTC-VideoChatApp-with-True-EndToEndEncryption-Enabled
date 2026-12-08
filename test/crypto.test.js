@@ -98,3 +98,35 @@ test('frame IVs are not reused', async () => {
   }
   assert.equal(ivs.size, 500);
 });
+
+test('epoch keys need the epoch secret, not just the link', async () => {
+  const { newEpochSecret, deriveEpochKeys, deriveRoomKeys, seal, open } = await import('../public/js/crypto.js');
+  const roomId = newRoomId();
+  const secret = newSecret();
+  const e1 = newEpochSecret();
+  const link = await deriveRoomKeys(roomId, secret);
+  const one = await deriveEpochKeys(roomId, secret, e1, 1);
+  const again = await deriveEpochKeys(roomId, secret, e1, 1);
+  const other = await deriveEpochKeys(roomId, secret, newEpochSecret(), 1);
+  assert.equal(one.safetyCode, again.safetyCode);
+  assert.notEqual(one.safetyCode, link.safetyCode);
+  assert.notEqual(one.safetyCode, other.safetyCode);
+  assert.notEqual(one.fingerprint, link.fingerprint);
+  const sealed = await seal(one.signalKey, { hi: 1 }, roomId, 'a', 'b');
+  assert.deepEqual(await open(one.signalKey, sealed, roomId, 'a', 'b'), { hi: 1 });
+  assert.equal(await open(link.signalKey, sealed, roomId, 'a', 'b'), null, 'link-only key must not open epoch messages');
+  assert.equal(await open(other.signalKey, sealed, roomId, 'a', 'b'), null);
+});
+
+test('pairwise channel: only the two members can read it', async () => {
+  const { newPairKeys, derivePairKey, seal, open } = await import('../public/js/crypto.js');
+  const a = await newPairKeys();
+  const b = await newPairKeys();
+  const c = await newPairKeys();
+  const ab = await derivePairKey(a.priv, b.pub, 'room', 'idA', 'idB');
+  const ba = await derivePairKey(b.priv, a.pub, 'room', 'idB', 'idA');
+  const ca = await derivePairKey(c.priv, a.pub, 'room', 'idA', 'idB');
+  const sealed = await seal(ab, { k: 'rekey' }, 'room', 'idA', 'idB');
+  assert.deepEqual(await open(ba, sealed, 'room', 'idA', 'idB'), { k: 'rekey' });
+  assert.equal(await open(ca, sealed, 'room', 'idA', 'idB'), null);
+});

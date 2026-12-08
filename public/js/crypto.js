@@ -111,7 +111,59 @@ export async function deriveRoomKeys(roomId, secret) {
   const mediaRoot = await deriveBytes(raw, `meet/v1/media-root${ctx}`, 32);
   const codeBytes = await deriveBytes(raw, `meet/v1/safety-code${ctx}`, 5);
   const hex = [...codeBytes].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
-  return { signalKey, mediaRoot, safetyCode: `${hex.slice(0, 4)} ${hex.slice(4, 8)} ${hex.slice(8, 10)}` };
+  return { epoch: 0, signalKey, mediaRoot, safetyCode: `${hex.slice(0, 4)} ${hex.slice(4, 8)} ${hex.slice(8, 10)}`, fingerprint: await fingerprint(mediaRoot) };
+}
+
+/** Short, human-comparable hash of a key. Safe to show: it is a one-way hash of the media root. */
+export async function fingerprint(bytes) {
+  const d = new Uint8Array(await subtle.digest('SHA-256', bytes));
+  const hex = [...d.slice(0, 8)].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return hex.match(/.{4}/g).join(' ');
+}
+
+/** A fresh random secret for one key generation (epoch). Never derived from the link. */
+export function newEpochSecret() {
+  return b64u(randomBytes(32));
+}
+
+/**
+ * Keys for key generation `epoch` (>= 1). They mix the link secret with a random epoch secret that was
+ * delivered to each remaining member over a private pairwise channel, so someone who only holds the
+ * link (or who held it and was removed) cannot derive them.
+ */
+export async function deriveEpochKeys(roomId, secret, epochSecret, epoch) {
+  if (!epoch) return deriveRoomKeys(roomId, secret);
+  const link = unb64u(secret);
+  const e = unb64u(epochSecret);
+  const ikm = new Uint8Array(link.length + e.length);
+  ikm.set(link);
+  ikm.set(e, link.length);
+  const ctx = `|${roomId}|${epoch}`;
+  const signalKey = await deriveAesKey(ikm, `meet/v2/signal${ctx}`, ['encrypt', 'decrypt']);
+  const mediaRoot = await deriveBytes(ikm, `meet/v2/media-root${ctx}`, 32);
+  const codeBytes = await deriveBytes(ikm, `meet/v2/safety-code${ctx}`, 5);
+  const hex = [...codeBytes].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return { epoch, signalKey, mediaRoot, safetyCode: `${hex.slice(0, 4)} ${hex.slice(4, 8)} ${hex.slice(8, 10)}`, fingerprint: await fingerprint(mediaRoot) };
+}
+
+/* ---------- pairwise channel (ECDH P-256) ---------- */
+
+export async function newPairKeys() {
+  const kp = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  const { x, y } = await subtle.exportKey('jwk', kp.publicKey);
+  return { priv: kp.privateKey, pub: { x, y } };
+}
+
+export function isPub(p) {
+  return !!p && typeof p === 'object' && /^[A-Za-z0-9_-]{43}$/.test(p.x || '') && /^[A-Za-z0-9_-]{43}$/.test(p.y || '');
+}
+
+/** AES key shared by exactly two members, bound to the room and to both ids. */
+export async function derivePairKey(priv, pub, roomId, idA, idB) {
+  const theirs = await subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: pub.x, y: pub.y, ext: true }, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const bits = new Uint8Array(await subtle.deriveBits({ name: 'ECDH', public: theirs }, priv, 256));
+  const [lo, hi] = [idA, idB].sort();
+  return deriveAesKey(bits, `meet/v2/pair|${roomId}|${lo}|${hi}`, ['encrypt', 'decrypt']);
 }
 
 /** AES-GCM key used to encrypt the frames that peer `peerId` sends. Non-extractable. */
