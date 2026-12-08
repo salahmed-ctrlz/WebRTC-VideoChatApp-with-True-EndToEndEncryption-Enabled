@@ -3,6 +3,8 @@ import { icon } from '../icons.js';
 import { Signaling } from '../signaling.js';
 import { Mesh } from '../mesh.js';
 import { formatMeetingHash } from '../crypto.js';
+import { avatarEl, cleanAvatar } from '../avatar.js';
+import { keyArt } from '../keyart.js';
 import { getLocalMedia, getScreen, listDevices, canShareScreen, canPickSpeaker, watchLevel } from '../media.js';
 
 export function room(root, app, session) {
@@ -12,7 +14,10 @@ export function room(root, app, session) {
 
   /* ---------- state ---------- */
   const local = { audio: session.tracks.audio, video: session.tracks.video };
-  const me = { name: session.name, micOn: session.micOn, camOn: session.camOn, hand: false };
+  const me = { name: session.name, micOn: session.micOn, camOn: session.camOn, hand: false, av: cleanAvatar(session.avatar) };
+  let keyVisible = false;
+  try { keyVisible = localStorage.getItem('key-visible') === '1' && features.keyDetails !== false; } catch { /* storage unavailable */ }
+  let waitingHost = false;
   const chatLog = [];
   let sinkId = session.sinkId || '';
   let mesh = null;
@@ -41,17 +46,20 @@ export function room(root, app, session) {
   const countEl = h('span', { class: 'count' });
   const panelEl = h('aside', { class: 'panel', hidden: true, 'aria-label': 'Side panel' });
   const controls = h('div', { class: 'controls', role: 'toolbar', 'aria-label': 'Meeting controls' });
+  const keybar = h('button', { class: 'keybar', type: 'button', hidden: true, onclick: () => showSecurity() });
+  const gate = h('div', { class: 'gate', hidden: true });
   const secureBtn = h('button', { class: 'secure', type: 'button', onclick: () => showSecurity() },
     icon('lock', 16), h('span', { class: 'secure-text' }, t('encrypted')));
 
   const shell = h('div', { class: 'room' },
     h('header', { class: 'room-top' },
       secureBtn,
+      keybar,
       h('div', { class: 'room-meta' }, h('span', { class: 'room-name' }, brand.name), countEl),
       h('button', { class: 'btn sm', type: 'button', onclick: copyInvite }, icon('copy', 16), h('span', { class: 'hide-sm' }, t('copyLink'))),
     ),
     banner,
-    h('div', { class: 'room-body' }, h('div', { class: 'stage-wrap' }, stage, waiting), panelEl),
+    h('div', { class: 'room-body' }, h('div', { class: 'stage-wrap' }, stage, waiting, gate), panelEl),
     controls,
   );
   root.append(shell);
@@ -210,7 +218,9 @@ export function room(root, app, session) {
     mesh = new Mesh({
       signaling: sig, roomId: meeting.roomId, keys, iceServers: config.iceServers,
       selfId: detail.id, name: me.name, useFrameEncryption: app.e2ee,
+      secret: meeting.secret, rotation: features.keyRotation !== false, rotateOnLeave: true, rotateEveryMinutes: brand.keyRotationMinutes,
     });
+    mesh.state.av = me.av;
     if (local.audio) mesh.camStream.addTrack(local.audio);
     if (local.video) mesh.camStream.addTrack(local.video);
     Object.assign(mesh.state, { audio: me.micOn && !!local.audio, video: me.camOn && !!local.video, hand: me.hand });
@@ -221,7 +231,13 @@ export function room(root, app, session) {
     mesh.addEventListener('peer-left', ({ detail: d }) => { if (d.name) toast(t('left', d.name)); schedule(); });
     mesh.addEventListener('hand', ({ detail: d }) => toast(t('raisedHand', d.name)));
     mesh.addEventListener('chat', ({ detail: m }) => addMessage({ ...m, self: false }));
+    mesh.addEventListener('epoch', ({ detail: d }) => onEpoch(d));
+    mesh.addEventListener('knock', ({ detail: d }) => { toast(t('knockToast', d.name)); schedule(); if (panel === 'people') paintPeople(); });
+    mesh.addEventListener('knock-clear', () => { if (panel === 'people') paintPeople(); });
+    mesh.addEventListener('removed', () => { leave('removed'); });
+    mesh.addEventListener('waiting', () => { waitingHost = true; render(); });
     for (const id of detail.peers) mesh.addPeer(id, { initiator: false });
+    mesh.rosterReady();
     online = true;
     banner.hidden = true;
     paintControls();
@@ -292,7 +308,12 @@ export function room(root, app, session) {
     el.dataset.kind = d.kind;
     el.classList.toggle('self', !!d.self && d.kind === 'camera');
     el.classList.toggle('no-video', !d.videoOn);
-    tile.avatar.firstChild.textContent = initials(d.peer ? d.peer.info.name : me.name);
+    const av = d.peer ? d.peer.info.av : me.av;
+    const avKey = av ? `${av.s}${av.c}` : `i:${d.peer ? d.peer.info.name : me.name}`;
+    if (tile.avKey !== avKey) {
+      tile.avKey = avKey;
+      tile.avatar.replaceChildren(av ? avatarEl(av, 72) : h('span', {}, initials(d.peer ? d.peer.info.name : me.name)));
+    }
     tile.nameEl.textContent = d.name;
     el.setAttribute('aria-label', d.name);
 
@@ -368,6 +389,10 @@ export function room(root, app, session) {
       waiting.append(h('strong', {}, t('waiting')), h('span', {}, t('waitingText')),
         h('button', { class: 'btn sm primary', type: 'button', onclick: copyInvite }, icon('copy', 16), t('copyLink')));
     }
+    paintKeybar();
+    gate.hidden = !waitingHost || (mesh?.epoch ?? 0) > 0;
+    if (!gate.hidden && !gate.firstChild) gate.append(h('strong', {}, t('waitingHost')), h('span', {}, t('waitingHostText')));
+    if (waitingHost && (mesh?.epoch ?? 0) > 0) waitingHost = false;
     secureBtn.classList.toggle('warn', !!mesh && !mesh.frameEncryption);
     secureBtn.querySelector('.secure-text').textContent = mesh && !mesh.frameEncryption ? t('mediaOnlyDtls') : t('encrypted');
     if (panel === 'people') paintPeople();
@@ -430,27 +455,35 @@ export function room(root, app, session) {
     return { tone: 'muted', text: t('connecting') };
   }
 
-  function personRow(name, { audio, video, hand, sec, you }) {
+  function personRow(name, { audio, video, hand, sec, you, av, id, host }) {
+    const canRemove = id && mesh?.isHost && features.hostControls !== false && mesh.rotationEnabled;
     return h('div', { class: 'person' },
-      h('span', { class: 'person-avatar' }, initials(name)),
-      h('span', { class: 'person-name' }, you ? `${name} (${t('you')})` : name),
+      av ? h('span', { class: 'person-avatar has-glyph' }, avatarEl(av, 32)) : h('span', { class: 'person-avatar' }, initials(name)),
+      h('span', { class: 'person-name' }, you ? `${name} (${t('you')})` : name, host && h('span', { class: 'host-tag' }, t('host'))),
       h('span', { class: 'person-icons' },
         hand && icon('hand', 16),
         !audio && icon('micOff', 16),
         !video && icon('videoOff', 16)),
-      sec && h('span', { class: `chip ${sec.tone}` }, sec.text));
+      sec && h('span', { class: `chip ${sec.tone}` }, sec.text),
+      canRemove && h('button', { class: 'btn sm person-remove', type: 'button', onclick: () => mesh.kick(id) }, t('removePerson')));
   }
 
   function paintPeople() {
-    const rows = [personRow(me.name, { audio: me.micOn && !!local.audio, video: me.camOn && !!local.video, hand: me.hand, you: true,
-      sec: mesh ? { tone: mesh.frameEncryption ? 'good' : 'warn', text: mesh.frameEncryption ? t('encryptedLabel') : t('mediaOnlyDtls') } : null })];
+    const rows = [personRow(me.name, { audio: me.micOn && !!local.audio, video: me.camOn && !!local.video, hand: me.hand, you: true, av: me.av,
+      host: mesh?.isHost, sec: mesh ? { tone: mesh.frameEncryption ? 'good' : 'warn', text: mesh.frameEncryption ? t('encryptedLabel') : t('mediaOnlyDtls') } : null })];
     for (const p of mesh?.peers.values() || []) {
-      if (p.info.name) rows.push(personRow(p.info.name, { audio: p.info.audio, video: p.info.video, hand: p.info.hand, sec: peerSecurity(p) }));
+      if (p.info.name) rows.push(personRow(p.info.name, { audio: p.info.audio, video: p.info.video, hand: p.info.hand, av: p.info.av, id: p.id, host: p.id === mesh.hostId, sec: peerSecurity(p) }));
     }
-    peopleList.replaceChildren(...rows,
+    const knocks = mesh?.isHost ? mesh.knocks : [];
+    peopleList.replaceChildren(...[
+      knocks.length ? h('div', { class: 'knocks' }, h('strong', {}, t('knocking')),
+        knocks.map((k) => h('div', { class: 'knock' }, h('span', {}, k.name),
+          h('button', { class: 'btn sm primary', type: 'button', onclick: () => mesh.admit(k.id) }, t('admit')),
+          h('button', { class: 'btn sm', type: 'button', onclick: () => mesh.deny(k.id) }, t('deny'))))) : null,
+      ...rows,
       h('div', { class: 'invite-block' }, h('strong', {}, t('invite')),
         h('div', { class: 'invite' }, h('input', { type: 'text', readonly: true, value: link, 'aria-label': t('invite'), onfocus: (e) => e.target.select() }),
-          h('button', { class: 'btn', type: 'button', onclick: copyInvite }, icon('copy', 16)))));
+          h('button', { class: 'btn', type: 'button', onclick: copyInvite }, icon('copy', 16))))].filter(Boolean));
   }
 
   function paintPanel() {
@@ -481,6 +514,31 @@ export function room(root, app, session) {
     return d;
   }
 
+  function onEpoch(d) {
+    const msg = d.reason === 'left' ? t('rotatedLeft', d.epoch) : d.reason === 'removed' ? t('rotatedRemoved', d.epoch)
+      : d.reason === 'locked' ? t('locked') : d.reason === 'unlocked' ? t('unlocked') : d.reason === 'joined' ? null : t('rotated', d.epoch);
+    if (msg) toast(msg);
+    waitingHost = false;
+    schedule();
+    if (panel === 'people') paintPeople();
+  }
+
+  function paintKeybar() {
+    keybar.hidden = !keyVisible || !mesh;
+    if (keybar.hidden) return;
+    const code = mesh.safetyCode;
+    if (keybar.dataset.code !== `${code}|${mesh.epoch}`) {
+      keybar.dataset.code = `${code}|${mesh.epoch}`;
+      keybar.replaceChildren(keyArt(code, 18), h('span', { class: 'keybar-gen' }, `${t('keyGeneration')} ${mesh.epoch}`), h('code', {}, code));
+    }
+  }
+
+  function setKeyVisible(on) {
+    keyVisible = on;
+    try { localStorage.setItem('key-visible', on ? '1' : '0'); } catch { /* storage unavailable */ }
+    paintKeybar();
+  }
+
   function showSecurity() {
     const rows = [];
     for (const p of mesh?.peers.values() || []) {
@@ -488,10 +546,22 @@ export function room(root, app, session) {
       const sec = peerSecurity(p);
       rows.push(h('li', {}, h('span', {}, p.info.name), h('span', { class: `chip ${sec.tone}` }, sec.text)));
     }
+    const code = mesh?.safetyCode || keys.safetyCode;
+    const host = mesh?.isHost && features.hostControls !== false;
+    const toggle = features.keyDetails !== false && h('label', { class: 'check' },
+      h('input', { type: 'checkbox', checked: keyVisible, onchange: (e) => setKeyVisible(e.target.checked) }), t('keyKeepVisible'));
     dialog(mesh && !mesh.frameEncryption ? t('mediaOnlyDtls') : t('encrypted'),
       h('p', { class: 'muted' }, t('securityCodeHelp')),
-      h('div', { class: 'code' }, keys.safetyCode),
+      keyArt(code, 72),
+      h('div', { class: 'code' }, code),
+      features.keyDetails !== false && mesh && h('dl', { class: 'kd-list' },
+        h('div', {}, h('dt', {}, t('keyGeneration')), h('dd', {}, String(mesh.epoch))),
+        h('div', {}, h('dt', {}, t('keyFingerprint')), h('dd', {}, mesh.fingerprint))),
+      toggle,
       rows.length ? h('ul', { class: 'sec-list' }, rows) : null,
+      host && mesh.rotationEnabled && h('div', { class: 'kd-actions' },
+        h('button', { class: 'btn sm', type: 'button', onclick: () => mesh.rotate({ reason: 'manual' }) }, t('rotateNow')),
+        h('button', { class: 'btn sm', type: 'button', onclick: () => mesh.setLocked(!mesh.locked) }, mesh.locked ? t('unlockRoom') : t('lockRoom'))),
       h('details', { class: 'how' }, h('summary', {}, t('howPrivate')), t('howPrivateBody').map((p) => h('p', {}, p))));
   }
 

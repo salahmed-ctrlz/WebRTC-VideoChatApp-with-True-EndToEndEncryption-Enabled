@@ -4,7 +4,9 @@
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createApp } from '../server/index.js';
 import { loadConfig } from '../server/config.js';
 
@@ -13,7 +15,10 @@ const { chromium } = require('playwright');
 const SHOTS = process.env.SHOTS;
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
 
-const app = createApp(loadConfig({ PORT: '0', MAX_PEERS: '6' }));
+// Rotate keys every ~9 seconds so the whole run also proves that calls survive timed rotations.
+const brandFile = join(tmpdir(), `e2e-brand-${process.pid}.json`);
+writeFileSync(brandFile, JSON.stringify({ ...JSON.parse(readFileSync(new URL('../brand.json', import.meta.url), 'utf8')), keyRotationMinutes: 0.15 }));
+const app = createApp(loadConfig({ PORT: '0', MAX_PEERS: '6', BRAND_FILE: brandFile }));
 app.server.listen(0, '127.0.0.1');
 await once(app.server, 'listening');
 const origin = `http://127.0.0.1:${app.server.address().port}`;
@@ -53,6 +58,7 @@ async function person(name, { viewport = { width: 1280, height: 800 }, url = ori
 }
 
 async function startMeeting(p) {
+  if (SHOTS) await p.page.screenshot({ path: `${SHOTS}/landing.png` });
   await p.page.click('text=New meeting');
   await joinFromLobby(p);
   return p.page.url();
@@ -79,6 +85,14 @@ async function playing(page, n, kind = 'camera') {
   }
 }
 
+async function p2chat(from, to) {
+  if (!(await from.page.locator('.chat-form input').isVisible())) await from.page.click('button[aria-label^="Chat"]');
+  if (!(await to.page.locator('.chat-form input').isVisible())) await to.page.click('button[aria-label^="Chat"]');
+  await from.page.fill('.chat-form input', 'after rotation');
+  await from.page.keyboard.press('Enter');
+  await to.page.waitForFunction(() => [...document.querySelectorAll('.msg-text')].some((m) => m.textContent === 'after rotation'), null, { timeout: 15000 });
+}
+
 try {
   const ana = await person('Ana');
   const link = await startMeeting(ana);
@@ -97,6 +111,7 @@ try {
   for (const p of [ana, ben, cy]) {
     await p.page.click('.secure');
     codes.push(await p.page.textContent('.dialog .code'));
+    if (SHOTS && p === ana) await p.page.screenshot({ path: `${SHOTS}/key-details.png` });
     await p.page.keyboard.press('Escape');
   }
   assert.equal(new Set(codes).size, 1, `codes differ: ${codes}`);
@@ -120,6 +135,27 @@ try {
     assert.equal(await p.page.getAttribute('.msg-text a', 'href'), 'https://example.com/x');
   }
   console.log('ok  encrypted chat delivered, rendered as text, links are safe');
+
+  // Key rotation: the host rolls the keys by hand; everyone lands on the same, newer generation and keeps talking.
+  const generation = async (p) => {
+    await p.page.click('.secure');
+    const g = Number(await p.page.textContent('.dialog .kd-list dd'));
+    await p.page.keyboard.press('Escape');
+    return g;
+  };
+  const before = await generation(ben);
+  await ana.page.click('.secure');
+  await ana.page.click('text=Rotate keys now');
+  await ana.page.keyboard.press('Escape');
+  await ben.page.waitForFunction((b) => document.querySelector('.keybar') || true, before);
+  await ben.page.waitForTimeout(2500);
+  const gens = [];
+  for (const p of [ana, ben, cy]) gens.push(await generation(p));
+  assert.ok(gens.every((g) => g > before), `generations did not advance: ${before} -> ${gens}`);
+  assert.ok(Math.max(...gens) - Math.min(...gens) <= 1, `members disagree about the generation: ${gens}`);
+  for (const p of [ana, ben, cy]) await playing(p.page, 2);
+  await p2chat(ana, ben);
+  console.log('ok  keys rotate while the call keeps running, chat still works after a rotation');
 
   // Mute state propagates.
   await ben.page.click('button[aria-label^="Mute"]');
@@ -174,6 +210,30 @@ try {
   assert.ok(overflow <= 0, `horizontal overflow on mobile: ${overflow}px`);
   if (SHOTS) await mo.page.screenshot({ path: `${SHOTS}/room-mobile.png` });
   console.log('ok  mobile room has no horizontal overflow');
+
+  // Removing someone: they are cut off, and the room locks so the link alone cannot bring them back.
+  // After the reconnect above the server decides who joined first, so find out who the host is.
+  let host = null;
+  for (const p of [ana, ben]) {
+    await p.page.click('button[aria-label^="People"]');
+    if (await p.page.locator('.panel .person').first().locator('.host-tag').count()) host = p;
+  }
+  assert.ok(host, 'someone must be host');
+  await host.page.locator('.person', { has: host.page.locator('.person-name', { hasText: /^Mo$/ }) }).locator('.person-remove').click();
+  await mo.page.waitForSelector('.landing', { timeout: 15000 });
+  assert.match(await mo.page.textContent('.notice'), /removed/i);
+  await mo.page.goto(link);
+  await mo.page.reload();
+  await mo.page.fill('#name', 'Mo');
+  await mo.page.waitForFunction(() => document.querySelector('.preview video')?.videoWidth > 0);
+  await mo.page.click('text=Join meeting');
+  await host.page.waitForSelector('.knock', { timeout: 20000 });
+  await mo.page.waitForSelector('.gate', { timeout: 20000 });
+  await host.page.waitForTimeout(1500);
+  assert.equal(await mo.page.locator('.tile:not(.self)').count(), 0, 'removed person must not see anyone');
+  await host.page.click('.knock >> text=Admit');
+  await playing(mo.page, 2);
+  console.log('ok  removed person is locked out until the host admits them again');
 
   assert.deepEqual(errors.filter((e) => !/favicon/.test(e)), [], 'console/page errors');
   console.log('ok  no console errors');
