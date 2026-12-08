@@ -2,6 +2,18 @@
 
 **Meetings the server can't listen to.**
 
+
+[![tests](https://github.com/salahmed-ctrlz/WebRTC-VideoChatApp-with-True-EndToEndEncryption-Enabled/actions/workflows/test.yml/badge.svg)](https://github.com/salahmed-ctrlz/WebRTC-VideoChatApp-with-True-EndToEndEncryption-Enabled/actions/workflows/test.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-2447f5.svg)](LICENSE)
+[![deploy to Render](https://img.shields.io/badge/deploy-Render-2447f5.svg)](https://render.com/deploy?repo=https://github.com/salahmed-ctrlz/WebRTC-VideoChatApp-with-True-EndToEndEncryption-Enabled)
+
+![Fragment landing page](docs/screenshots/landing.png)
+
+<p>
+  <img src="docs/screenshots/people.png" width="49%" alt="Four people in a meeting with the host's People panel" />
+  <img src="docs/screenshots/key-details.png" width="49%" alt="Key details: safety code, key picture, generation and fingerprint" />
+</p>
+
 Fragment (formerly Private Meet) is a self-hosted, browser-based meeting app. Video, audio, chat and even who is talking are encrypted on your device before they leave it. The server only ever relays sealed blobs it cannot read. There are no accounts, no build step, and the whole backend is one small Node process.
 
 Start a meeting, send the link, talk. Up to six people by default, with screen sharing, chat, a spotlight view, and keys that roll over automatically while the call keeps running.
@@ -189,6 +201,16 @@ public/     the client: ES modules, CSS, no build step
 test/       unit tests and the real-browser end-to-end test
 brand.json  whitelabel configuration
 ```
+
+## More documentation
+
+- [docs/KEYS.md](docs/KEYS.md): the key scheme, written so it can be reviewed
+- [SECURITY.md](SECURITY.md): threat model, known limits, how to report a vulnerability
+- [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## Status
+
+Version 2.0. It works and is tested, but it is a one-person project that has not been independently audited. Treat it accordingly, and read the limits above before using it for anything serious.
 
 ## Development
 

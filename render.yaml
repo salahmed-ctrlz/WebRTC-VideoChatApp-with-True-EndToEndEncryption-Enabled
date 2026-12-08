@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: private-meet
+    name: fragment
     runtime: node
     plan: free
     buildCommand: npm ci --omit=dev
