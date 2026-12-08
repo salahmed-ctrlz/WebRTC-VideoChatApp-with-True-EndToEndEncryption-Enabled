@@ -1,10 +1,10 @@
-# Private Meet
+# Fragment
 
-**Group video calls where the server is deliberately blind.**
+**Meetings the server can't listen to.**
 
-Private Meet is a self-hosted, browser-based meeting app. Video, audio, chat and even who is talking are encrypted on your device before they leave it. The server only ever relays sealed blobs it cannot read. There are no accounts, no build step, and the whole backend is one small Node process.
+Fragment (formerly Private Meet) is a self-hosted, browser-based meeting app. Video, audio, chat and even who is talking are encrypted on your device before they leave it. The server only ever relays sealed blobs it cannot read. There are no accounts, no build step, and the whole backend is one small Node process.
 
-Start a meeting, send the link, talk. Up to six people by default, with screen sharing, chat and a spotlight view.
+Start a meeting, send the link, talk. Up to six people by default, with screen sharing, chat, a spotlight view, and keys that roll over automatically while the call keeps running.
 
 > Originally built as a Master's thesis project on end-to-end encryption in WebRTC video streaming. Version 2 is a ground-up rewrite. See [The story so far](#the-story-so-far).
 
@@ -26,8 +26,8 @@ Open http://localhost:3000. Cameras only work on `localhost` or over HTTPS, so p
 With Docker:
 
 ```bash
-docker build -t private-meet .
-docker run -p 3000:3000 -e TRUST_PROXY=1 private-meet
+docker build -t fragment .
+docker run -p 3000:3000 -e TRUST_PROXY=1 fragment
 ```
 
 ## The story so far
@@ -54,7 +54,9 @@ Version 2 keeps the thesis idea and removes the places where the server could ch
 | What the server sees | Signalling and metadata in the clear | Opaque sealed messages only |
 | Key agreement | ECDH negotiated through the server | Secret lives in the URL fragment, never sent to the server |
 | Media encryption | AES-GCM frames | Per-sender AES-GCM frames with authenticated headers, in a worker |
-| Verification | None | Safety code to read aloud, per-person decryption status |
+| Verification | None | Safety code and key picture to compare, per-person decryption status |
+| Key lifetime | One key for the whole call | Fresh key generations: on a timer, whenever someone leaves, or when the host removes someone |
+| Control | None | Host can remove people, lock the room and approve newcomers |
 | Features | Video and chat | Screen share, spotlight, active speaker, raise hand, device settings |
 | Front end | Single script | Vanilla ES modules, no build step, no CDNs, no external fonts |
 | Branding | Hard-coded | Whitelabel through one `brand.json` |
@@ -74,6 +76,9 @@ The browser sends `ROOMID` to the server so it can group people into a room. `SE
 - **Signalling.** Offers, answers, ICE candidates, display names, mute state and chat are sealed with AES-GCM before they leave your device. The relay forwards opaque blobs. Each message is bound to the room and to its sender and recipient, so the server cannot re-address, re-attribute or edit it, and it cannot swap the DTLS fingerprints in an offer to sit in the middle of a call.
 - **Media.** Audio and video travel directly between participants. On top of the normal DTLS-SRTP, every encoded frame is encrypted in a worker with a key derived per sender from the room secret. Frames that fail authentication are dropped and never decoded.
 - **Safety code.** A short code derived from the secret appears in the lobby and in the room. Read it out to confirm everyone holds the same key.
+- **Key rotation.** The link gives everyone generation 0. A host (the earliest member still present) can start a new generation at any time: it makes a fresh random secret and sends it to each remaining member over a private pairwise channel (ECDH), then every key is derived from the link secret mixed with that new secret. Someone who only has the link, or who just left or was removed, cannot derive it. This happens automatically every few minutes (`keyRotationMinutes` in `brand.json`), whenever anyone leaves, and on demand. Calls are not interrupted: receivers learn the new key first and keep the previous one for a moment, and senders switch a second later, once everyone has it.
+- **Host controls.** The host can remove a person (the room rotates without them and locks) and approve newcomers while the room is locked. After a rotation a newcomer holding only the link has to be admitted by the host, so a leaked link stops being enough.
+- **Key details.** The key panel shows the current generation, the safety code, a picture of the key and a fingerprint. A toggle keeps them on screen during the call.
 - **Honest status.** The People panel shows, per participant, whether their frames are actually being decrypted.
 
 ### What it does not protect
@@ -83,7 +88,8 @@ Being clear about limits is part of the design.
 - Anyone with the link can join. Treat it like a password. There are no per-user identities; names are whatever people type.
 - The server can see that a room exists, how many connections it has, IP addresses, and message sizes and timing.
 - Participants can see each other's IP addresses, as with any peer-to-peer call.
-- If someone leaves, the key does not change. Start a new meeting if a link leaks.
+- The host is whoever joined first and is still present, not a verified identity. Anyone who gets the link while the room is unlocked can still join as a normal participant. Lock the room, or remove them, if a link leaks.
+- Keys rotate in generations, not as a continuous per-message ratchet. A member who leaves keeps whatever they already saw, but nothing after the rotation.
 - You trust whoever serves the JavaScript, as with any web app. That is the reason to self-host it.
 - A few bytes at the start of each frame (1 for audio, 3 or 10 for video) stay readable because the RTP packetiser needs them. They are authenticated but not secret.
 
@@ -103,11 +109,16 @@ Everything visible is configured in `brand.json`. Point `BRAND_FILE` at a differ
   "name": "Acme Calls",
   "tagline": "Calls for the Acme team.",
   "logo": "/logo.svg",
+  "mark": "#",
   "accent": "#5b5bd6",
+  "keyRotationMinutes": 10,
   "theme": "system",
   "links": [{ "label": "Terms", "url": "https://acme.example/terms" }],
   "credit": null,
-  "features": { "chat": true, "screenShare": true, "raiseHand": true },
+  "features": {
+    "chat": true, "screenShare": true, "raiseHand": true,
+    "keyRotation": true, "hostControls": true, "keyDetails": true, "avatars": true
+  },
   "requireFrameEncryption": true,
   "strings": { "newMeeting": "Start a call" }
 }
@@ -116,12 +127,14 @@ Everything visible is configured in `brand.json`. Point `BRAND_FILE` at a differ
 | Field | Meaning |
 | --- | --- |
 | `name`, `tagline` | Page title, header and landing headline |
-| `logo` | Path or URL of an image. Empty uses a generic mark. Put local files in `public/` |
+| `logo` | Path or URL of an image. Empty shows the name as a wordmark. Put local files in `public/` |
+| `mark` | One or two characters shown after the wordmark in the accent colour, or `null` |
+| `keyRotationMinutes` | How often the host rolls the keys on its own. `0` turns the timer off (leave and remove still rotate) |
 | `accent` | Hex colour for buttons and highlights. Text on top of it is picked for contrast |
 | `theme` | `system`, `light` or `dark` default. Users can still toggle |
 | `links` | Footer links |
 | `credit` | `{ "text", "url" }` shown bottom right, or `null` to hide it |
-| `features` | Turn chat, screen sharing and raise hand on or off |
+| `features` | Turn chat, screen sharing, raise hand, key rotation, host controls, the key details panel and avatars on or off |
 | `requireFrameEncryption` | `false` lets unsupported browsers in with transport encryption only; the room shows a warning |
 | `strings` | Override any UI text. Keys are in `public/js/strings.js` |
 
