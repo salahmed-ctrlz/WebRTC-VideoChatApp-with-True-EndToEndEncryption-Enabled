@@ -1,11 +1,13 @@
 {
-  "name": "private-meet",
+  "name": "fragment",
   "version": "2.0.0",
   "description": "Self-hosted group video meetings with end-to-end encrypted media. Peer-to-peer, no accounts, no build step.",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",

@@ -185,5 +185,5 @@ test('TURN credentials are short-lived HMACs and secrets stay server-side', () =
 
 test('brand file values are validated', () => {
   const cfg = loadConfig({ BRAND_FILE: '/nonexistent.json' });
-  assert.equal(cfg.brand.accent, '#2f9e6f');
+  assert.equal(cfg.brand.accent, '#2447f5');
 });

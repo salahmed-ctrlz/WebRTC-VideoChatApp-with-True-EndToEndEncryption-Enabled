@@ -6,14 +6,16 @@ import { dirname, resolve } from 'node:path';
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const DEFAULT_BRAND = {
-  name: 'Private Meet',
-  tagline: 'Video meetings that only the people in them can see.',
+  name: 'Fragment',
+  tagline: "Meetings the server can't listen to.",
   logo: null,
-  accent: '#2f9e6f',
+  mark: '#',
+  keyRotationMinutes: 10,
+  accent: '#2447f5',
   theme: 'system',
   links: [],
   credit: null,
-  features: { chat: true, screenShare: true, raiseHand: true },
+  features: { chat: true, screenShare: true, raiseHand: true, keyRotation: true, hostControls: true, keyDetails: true, avatars: true },
   requireFrameEncryption: true,
   strings: {},
 };
@@ -44,6 +46,8 @@ function sanitizeBrand(raw) {
     : [];
   if (b.credit && !(typeof b.credit.text === 'string' && /^https?:\/\//.test(b.credit.url || ''))) b.credit = null;
   if (b.logo && !/^(https?:\/\/|\/)/.test(b.logo)) b.logo = null;
+  b.keyRotationMinutes = Number.isFinite(b.keyRotationMinutes) ? Math.min(1440, Math.max(0, Math.round(b.keyRotationMinutes * 100) / 100)) : DEFAULT_BRAND.keyRotationMinutes;
+  b.mark = typeof b.mark === 'string' && b.mark.length <= 2 ? b.mark : null;
   b.strings = b.strings && typeof b.strings === 'object' ? b.strings : {};
   return b;
 }

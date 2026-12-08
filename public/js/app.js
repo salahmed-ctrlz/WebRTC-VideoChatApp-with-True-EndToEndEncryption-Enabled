@@ -55,8 +55,9 @@ app.logo = () => {
   return h(
     'a',
     { class: 'brand', href: location.pathname, 'aria-label': brand.name, onclick: (e) => { e.preventDefault(); app.go(null); } },
-    brand.logo ? h('img', { src: brand.logo, alt: '', class: 'brand-logo' }) : h('span', { class: 'brand-mark' }, icon('video', 18)),
-    h('span', { class: 'brand-name' }, brand.name),
+    brand.logo
+      ? h('img', { src: brand.logo, alt: '', class: 'brand-logo' })
+      : h('span', { class: 'wordmark' }, brand.name, brand.mark && h('span', { class: 'wordmark-mark', 'aria-hidden': 'true' }, brand.mark)),
   );
 };
 
@@ -91,7 +92,7 @@ app.enterRoom = (session) => {
 
 app.leaveRoom = (reason) => {
   inRoom = false;
-  render(landing, { left: reason === 'left' });
+  render(landing, { left: reason === 'left' || reason === 'removed', removed: reason === 'removed' });
 };
 
 function render(view, props) {

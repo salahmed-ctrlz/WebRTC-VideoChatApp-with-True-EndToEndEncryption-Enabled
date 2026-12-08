@@ -1,12 +1,25 @@
 {
-  "name": "Private Meet",
-  "tagline": "Video meetings that only the people in them can see.",
+  "name": "Fragment",
+  "tagline": "Meetings the server can't listen to.",
   "logo": null,
-  "accent": "#2f9e6f",
+  "accent": "#2447f5",
   "theme": "system",
   "links": [],
-  "credit": { "text": "salaheddinemedkour.me", "url": "https://salaheddinemedkour.me" },
-  "features": { "chat": true, "screenShare": true, "raiseHand": true },
+  "credit": {
+    "text": "salaheddinemedkour.me",
+    "url": "https://salaheddinemedkour.me"
+  },
+  "features": {
+    "chat": true,
+    "screenShare": true,
+    "raiseHand": true,
+    "keyRotation": true,
+    "hostControls": true,
+    "keyDetails": true,
+    "avatars": true
+  },
   "requireFrameEncryption": true,
-  "strings": {}
+  "strings": {},
+  "mark": "#",
+  "keyRotationMinutes": 10
 }

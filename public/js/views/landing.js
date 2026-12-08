@@ -1,8 +1,7 @@
 import { h, t } from '../ui.js';
-import { icon } from '../icons.js';
-import { parseMeeting } from '../crypto.js';
+import { parseMeeting, newRoomId, newSecret } from '../crypto.js';
 
-export function landing(root, app, { error, left } = {}) {
+export function landing(root, app, { error, left, removed } = {}) {
   const input = h('input', {
     type: 'text', id: 'join-input', name: 'link', placeholder: t('joinPlaceholder'),
     autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', 'aria-label': t('joinWithLink'),
@@ -22,25 +21,37 @@ export function landing(root, app, { error, left } = {}) {
     app.go(meeting);
   };
 
-  const point = (title, text) => h('li', {}, h('strong', {}, title), h('span', {}, text));
   const cfg = app.config;
+  // A real, throwaway example so the anatomy below is not a made-up string.
+  const sample = { room: newRoomId(), secret: newSecret() };
 
   root.append(
     h('div', { class: 'page' },
       h('header', { class: 'topbar' }, app.logo(), app.themeButton()),
       h('main', { class: 'landing' },
-        left && h('div', { class: 'notice' }, h('span', {}, t('leftTitle')),
-          app.meeting && h('button', { class: 'btn sm', type: 'button', onclick: () => app.go(app.meeting) }, t('rejoin'))),
-        h('h1', {}, app.brand.tagline),
-        h('div', { class: 'cta' },
-          h('button', { class: 'btn primary lg', type: 'button', onclick: app.newMeeting }, icon('video'), t('newMeeting')),
-          h('form', { class: 'join-form', onsubmit: submit }, input, h('button', { class: 'btn', type: 'submit' }, t('join'))),
+        h('div', { class: 'landing-lead' },
+          left && h('div', { class: 'notice' }, h('span', {}, removed ? t('removedTitle') : t('leftTitle')),
+            app.meeting && !removed && h('button', { class: 'btn sm', type: 'button', onclick: () => app.go(app.meeting) }, t('rejoin'))),
+          h('h1', {}, app.brand.tagline),
+          h('p', { class: 'lede' }, t('lede', cfg.maxPeers)),
+          h('div', { class: 'cta' },
+            h('button', { class: 'btn primary lg', type: 'button', onclick: app.newMeeting }, t('newMeeting')),
+            h('form', { class: 'join-form', onsubmit: submit }, input, h('button', { class: 'btn', type: 'submit' }, t('join'))),
+          ),
+          message,
         ),
-        message,
-        h('ul', { class: 'points' },
-          point(t('noAccount'), t('noAccountText')),
-          point(t('upTo', cfg.maxPeers), t('upToText')),
-          app.brand.features.screenShare && point(t('shareScreen'), t('shareScreenText')),
+        h('figure', { class: 'anatomy' },
+          h('figcaption', {}, t('anatomyTitle')),
+          h('div', { class: 'url', 'aria-label': t('anatomyTitle') },
+            h('span', { class: 'u-host' }, `${location.host}/#`),
+            h('span', { class: 'u-room' }, sample.room),
+            h('span', { class: 'u-dot' }, '.'),
+            h('span', { class: 'u-key' }, sample.secret),
+          ),
+          h('dl', { class: 'u-legend' },
+            h('div', { class: 'u-room-l' }, h('dt', {}, t('roomPart')), h('dd', {}, t('roomPartText'))),
+            h('div', { class: 'u-key-l' }, h('dt', {}, t('keyPart')), h('dd', {}, t('keyPartText'))),
+          ),
         ),
         h('details', { class: 'how' },
           h('summary', {}, t('howPrivate')),
