@@ -2,6 +2,8 @@ import { h, t, copyText, toast } from '../ui.js';
 import { icon } from '../icons.js';
 import { getLocalMedia, listDevices, canPickSpeaker, watchLevel } from '../media.js';
 import { formatMeetingHash } from '../crypto.js';
+import { keyArt } from '../keyart.js';
+import { avatarEl, newAvatar, cleanAvatar, randomSeed, AVATAR_COLORS } from '../avatar.js';
 
 const NAME_KEY = 'display-name';
 const load = (k) => { try { return localStorage.getItem(k) || ''; } catch { return ''; } };
@@ -20,6 +22,22 @@ export function lobby(root, app) {
   let ctx = null;
   let handedOff = false;
   let alive = true;
+
+  // Avatar: random pixel glyph, colour chosen by the person. Kept on this device only.
+  let av = (() => { try { return cleanAvatar(JSON.parse(localStorage.getItem('avatar'))); } catch { return null; } })() || newAvatar();
+  const avatarHost = h('div', { class: 'avatar-pick-preview' });
+  const swatches = h('div', { class: 'swatches', role: 'radiogroup', 'aria-label': t('pickColor') });
+  const colorInput = h('input', { type: 'color', class: 'swatch-custom', 'aria-label': t('pickColor'), value: av.c,
+    oninput: (e) => { av = { ...av, c: e.target.value }; paintAvatar(); } });
+  function paintAvatar() {
+    save('avatar', JSON.stringify(av));
+    avatarHost.replaceChildren(avatarEl(av, 56));
+    swatches.replaceChildren(...AVATAR_COLORS.map((c) => h('button', {
+      type: 'button', class: `swatch${c === av.c ? ' on' : ''}`, style: { background: c }, role: 'radio',
+      'aria-checked': String(c === av.c), 'aria-label': c, onclick: () => { av = { ...av, c }; colorInput.value = c; paintAvatar(); },
+    })), colorInput);
+  }
+  paintAvatar();
 
   const preview = h('video', { autoplay: true, muted: true, playsinline: true, class: 'mirror' });
   preview.muted = true;
@@ -115,6 +133,7 @@ export function lobby(root, app) {
       micOn: micOn && !!audio,
       camOn: camOn && !!video,
       sinkId: spkSel.value,
+      avatar: brand.features.avatars === false ? null : av,
     });
   }
 
@@ -138,10 +157,15 @@ export function lobby(root, app) {
           h('p', { class: 'muted' }, t('readyText')),
           blocked && h('div', { class: 'banner danger', role: 'alert' }, h('strong', {}, t('unsupportedTitle')), h('span', {}, t('unsupportedBody'))),
           h('div', { class: 'field' }, h('label', { for: 'name' }, t('yourName')), nameInput),
+          brand.features.avatars !== false && h('div', { class: 'avatar-pick' }, avatarHost,
+            h('div', { class: 'avatar-pick-controls' },
+              h('span', { class: 'label' }, t('avatar')),
+              swatches),
+            h('button', { class: 'btn sm', type: 'button', onclick: () => { av = { ...av, s: randomSeed() }; paintAvatar(); } }, t('shuffle'))),
           h('div', { class: 'field' }, h('label', { for: 'cam' }, t('camera')), camSel),
           h('div', { class: 'field' }, h('label', { for: 'mic' }, t('microphone')), micSel),
           canPickSpeaker() && h('div', { class: 'field' }, h('label', { for: 'spk' }, t('speaker')), spkSel),
-          h('div', { class: 'secure-note' }, icon('lock', 18),
+          h('div', { class: 'secure-note' }, keyArt(keys.safetyCode, 36),
             h('div', {}, h('strong', {}, t('encrypted')), h('span', { class: 'muted' }, ` · ${t('securityCode')} `), h('code', {}, keys.safetyCode))),
           blocked ? null : joinBtn,
           blocked ? null : joinWithout,
