@@ -459,7 +459,7 @@ export function room(root, app, session) {
     const canRemove = id && mesh?.isHost && features.hostControls !== false && mesh.rotationEnabled;
     return h('div', { class: 'person' },
       av ? h('span', { class: 'person-avatar has-glyph' }, avatarEl(av, 32)) : h('span', { class: 'person-avatar' }, initials(name)),
-      h('span', { class: 'person-name' }, you ? `${name} (${t('you')})` : name, host && h('span', { class: 'host-tag' }, t('host'))),
+      h('span', { class: 'person-name' }, h('span', { class: 'person-name-text' }, you ? `${name} (${t('you')})` : name), host && h('span', { class: 'host-tag' }, t('host'))),
       h('span', { class: 'person-icons' },
         hand && icon('hand', 16),
         !audio && icon('micOff', 16),
