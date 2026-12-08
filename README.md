@@ -7,6 +7,8 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-2447f5.svg)](LICENSE)
 [![deploy to Render](https://img.shields.io/badge/deploy-Render-2447f5.svg)](https://render.com/deploy?repo=https://github.com/salahmed-ctrlz/WebRTC-VideoChatApp-with-True-EndToEndEncryption-Enabled)
 
+**Live demo:** https://fragment-f52q.onrender.com (free tier: it sleeps when idle, so the first load can take up to a minute, and calls across strict networks may need a TURN server, see below)
+
 ![Fragment landing page](docs/screenshots/landing.png)
 
 <p>
