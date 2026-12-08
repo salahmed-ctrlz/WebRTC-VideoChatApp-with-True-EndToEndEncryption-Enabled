@@ -37,10 +37,10 @@ function bitsFor(seed, n) {
 }
 
 /** Draws a mirrored glyph from an array of 15 bits (3 columns x 5 rows, mirrored to 5 columns). */
-export function glyph(bits, color, size, extraClass = '') {
+export function glyph(bits, color, size, extraClass = '', margin = 0) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('viewBox', '0 0 5 5');
+  svg.setAttribute('viewBox', `${-margin} ${-margin} ${5 + 2 * margin} ${5 + 2 * margin}`);
   svg.setAttribute('width', String(size));
   svg.setAttribute('height', String(size));
   svg.setAttribute('class', `glyph ${extraClass}`.trim());
@@ -66,5 +66,5 @@ export function glyph(bits, color, size, extraClass = '') {
 
 export function avatarEl(av, size = 40) {
   const a = cleanAvatar(av) || { s: 'guest', c: AVATAR_COLORS[0] };
-  return glyph(bitsFor(a.s, 15), a.c, size, 'avatar-glyph');
+  return glyph(bitsFor(a.s, 15), a.c, size, 'avatar-glyph', 1);
 }

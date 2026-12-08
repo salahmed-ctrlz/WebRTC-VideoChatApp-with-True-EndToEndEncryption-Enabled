@@ -376,7 +376,7 @@ input[type='text'], select { border-radius: 4px; }
 /* ---------- Avatars, key bar, host controls ---------- */
 .glyph { display: block; flex: none; }
 .glyph rect { fill: var(--glyph, var(--accent)); }
-.avatar-glyph { background: color-mix(in srgb, var(--glyph) 16%, #0c1017); padding: 14%; box-sizing: border-box; border-radius: 4px; }
+.avatar-glyph { background: color-mix(in srgb, var(--glyph) 16%, #0c1017); border-radius: 4px; }
 .avatar span.glyph, .avatar > .glyph { width: clamp(48px, 24%, 96px); height: auto; aspect-ratio: 1; }
 .person-avatar.has-glyph { background: none; border-radius: 4px; width: 32px; height: 32px; }
 .person-avatar.has-glyph .glyph { width: 32px; height: 32px; }
